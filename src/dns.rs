@@ -230,26 +230,43 @@ fn format_errors(errors: &[ApiError]) -> String {
         .join(", ")
 }
 
-/// Poll Cloudflare's DNS-over-HTTPS resolver until the TXT value is visible.
+/// Public DNS-over-HTTPS resolvers used to check propagation. Querying more
+/// than one avoids being fooled by a cached negative answer in a single
+/// resolver right after the TXT record is created.
+const DOH_ENDPOINTS: [&str; 2] = [
+    "https://cloudflare-dns.com/dns-query",
+    "https://dns.google/resolve",
+];
+
+/// Poll public DoH resolvers until every expected TXT value is visible.
 /// Returns false on timeout (callers may decide to continue anyway).
-pub async fn wait_for_txt(
+pub async fn wait_for_txt_records(
     client: &reqwest::Client,
-    name: &str,
-    value: &str,
+    expected: &[(String, String)],
     timeout: Duration,
 ) -> Result<bool> {
     let deadline = Instant::now() + timeout;
+    // Give the authoritative servers a moment to pick up the new records
+    // before the first query (and before a negative answer can get cached).
+    tokio::time::sleep(Duration::from_secs(2)).await;
     loop {
-        match fetch_txt(client, name).await {
-            Ok(values) if values.iter().any(|v| v == value) => return Ok(true),
-            Ok(values) => debug!("DNS TXT {name} not propagated yet: {values:?}"),
-            Err(err) => debug!("DNS lookup for {name} failed: {err:#}"),
+        let mut missing = Vec::new();
+        for (name, value) in expected {
+            let (visible, details) = txt_visible(client, name, value).await;
+            if !visible {
+                missing.push(format!("{name}={value}: {details}"));
+            }
         }
+        if missing.is_empty() {
+            return Ok(true);
+        }
+        debug!("TXT records not propagated yet: {}", missing.join(" | "));
         if Instant::now() >= deadline {
             warn!(
-                "timed out after {:?} waiting for TXT {name} to propagate; \
-                 continuing, the ACME server will retry validation",
-                timeout
+                "timed out after {:?} waiting for TXT records to propagate; \
+                 continuing, the ACME server will retry validation. Last result: {}",
+                timeout,
+                missing.join(" | ")
             );
             return Ok(false);
         }
@@ -257,10 +274,29 @@ pub async fn wait_for_txt(
     }
 }
 
-async fn fetch_txt(client: &reqwest::Client, name: &str) -> Result<Vec<String>> {
+/// Check whether `value` is visible for `name` from at least one DoH resolver.
+/// The second element describes what each resolver returned when not visible.
+async fn txt_visible(client: &reqwest::Client, name: &str, value: &str) -> (bool, String) {
+    let mut details = Vec::new();
+    for endpoint in DOH_ENDPOINTS {
+        match fetch_txt(client, endpoint, name).await {
+            Ok(values) => {
+                if values.iter().any(|v| v == value) {
+                    return (true, String::new());
+                }
+                details.push(format!("{endpoint}: {values:?}"));
+            }
+            Err(err) => details.push(format!("{endpoint}: {err:#}")),
+        }
+    }
+    (false, details.join("; "))
+}
+
+async fn fetch_txt(client: &reqwest::Client, endpoint: &str, name: &str) -> Result<Vec<String>> {
     #[derive(Deserialize)]
     struct DohResponse {
-        #[serde(default)]
+        // DoH JSON uses the capitalized `Answer` field.
+        #[serde(rename = "Answer", default)]
         answer: Vec<DohAnswer>,
     }
     #[derive(Deserialize)]
@@ -270,13 +306,13 @@ async fn fetch_txt(client: &reqwest::Client, name: &str) -> Result<Vec<String>> 
     }
 
     let response = client
-        .get("https://cloudflare-dns.com/dns-query")
+        .get(endpoint)
         .query(&[("name", name), ("type", "TXT")])
         .header("Accept", "application/dns-json")
         .send()
         .await?;
     if !response.status().is_success() {
-        bail!("DoH query returned {}", response.status());
+        bail!("DoH query to {endpoint} returned {}", response.status());
     }
     let body: DohResponse = response.json().await?;
     Ok(body

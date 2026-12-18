@@ -210,6 +210,7 @@ restricted to the zones you manage. If `zone_id` is omitted, the zone is discove
 - On startup the certificate expiry is checked. If it expires within `renew_before_days`, or cannot be loaded, a new certificate is requested.
 - If renewal fails but a previous valid certificate exists, the previous one is kept and a warning is logged.
 - Renewed certificates are hot-reloaded into the TLS listener.
+- Failed ACME orders are retried up to three times with fresh TXT records.
 
 ### Staging
 
@@ -223,11 +224,9 @@ Delete `acme-account.json` when switching ACME directories: the account is tied 
 
 ### DNS-01 flow
 
-For each authorization in the order:
-
-1. Create a `_acme-challenge.<domain>` TXT record through the Cloudflare API.
-2. Poll Cloudflare DNS-over-HTTPS until the value propagates, up to `dns_propagation_timeout_secs`.
-3. Mark the challenge as ready.
+1. Create every `_acme-challenge.<domain>` TXT record needed by the order through the Cloudflare API. Wildcard and apex authorizations share the same record name, so all values are created before any challenge is marked ready.
+2. Poll public DNS-over-HTTPS resolvers (Cloudflare and Google) until every TXT value is visible, up to `dns_propagation_timeout_secs`. This check is advisory: on timeout the ACME server may still validate successfully.
+3. Mark all challenges as ready and wait for the order.
 4. Delete the created TXT records when the order finishes, successfully or not.
 
 ## Performance

@@ -16,12 +16,15 @@ use rcgen::{CertificateParams, KeyPair};
 
 use crate::{
     config::{AcmeConfig, DnsProviderConfig},
-    dns::{CloudflareDns, DnsRecord, wait_for_txt},
+    dns::{CloudflareDns, DnsRecord, wait_for_txt_records},
     tls::CertStore,
 };
 
 /// How long to wait for the ACME order / certificate before giving up.
 const ORDER_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// How many times a failed order is retried (with fresh TXT records).
+const ISSUE_ATTEMPTS: usize = 3;
 
 pub struct IssuedCertificate {
     pub cert_pem: String,
@@ -60,17 +63,39 @@ pub async fn issue_certificate(
         .collect();
     info!("requesting certificate for {identifiers:?}");
 
-    let mut order = account.new_order(&NewOrder::new(&identifiers)).await?;
+    let mut last_error = None;
+    for attempt in 1..=ISSUE_ATTEMPTS {
+        info!("ACME order attempt {attempt}/{ISSUE_ATTEMPTS}");
+        let mut records: Vec<DnsRecord> = Vec::new();
+        let result = async {
+            let mut order = account
+                .new_order(&NewOrder::new(&identifiers))
+                .await
+                .context("creating ACME order")?;
+            complete_order(&mut order, base_domains, &dns, &http, acme, &mut records).await
+        }
+        .await;
 
-    let mut records: Vec<DnsRecord> = Vec::new();
-    let result = complete_order(&mut order, base_domains, &dns, &http, acme, &mut records).await;
+        for record in &records {
+            if let Err(err) = dns.delete_txt(record).await {
+                warn!("failed to clean up TXT record {}: {err:#}", record.name);
+            }
+        }
 
-    for record in &records {
-        if let Err(err) = dns.delete_txt(record).await {
-            warn!("failed to clean up TXT record {}: {err:#}", record.name);
+        match result {
+            Ok(certificate) => return Ok(certificate),
+            Err(err) => {
+                warn!("ACME attempt {attempt} failed: {err:#}");
+                last_error = Some(err);
+                if attempt < ISSUE_ATTEMPTS {
+                    let delay = Duration::from_secs(10 * attempt as u64);
+                    info!("retrying in {delay:?}");
+                    tokio::time::sleep(delay).await;
+                }
+            }
         }
     }
-    result
+    Err(last_error.expect("at least one ACME attempt was made"))
 }
 
 async fn complete_order(
@@ -81,36 +106,62 @@ async fn complete_order(
     acme: &AcmeConfig,
     records: &mut Vec<DnsRecord>,
 ) -> Result<IssuedCertificate> {
-    let mut auths = order.authorizations();
-    while let Some(auth) = auths.next().await {
-        let mut auth = auth?;
-        let mut challenge = auth
-            .challenge(ChallengeType::Dns01)
-            .context("ACME server did not offer a DNS-01 challenge")?;
+    // Phase 1: provision every TXT record. Wildcard and apex authorizations
+    // share the same `_acme-challenge` name, so all values must coexist
+    // before any challenge is marked ready.
+    let mut pending: Vec<(String, String)> = Vec::new();
+    {
+        let mut auths = order.authorizations();
+        while let Some(auth) = auths.next().await {
+            let mut auth = auth.context("fetching ACME authorization")?;
+            let challenge = auth
+                .challenge(ChallengeType::Dns01)
+                .context("ACME server did not offer a DNS-01 challenge")?;
 
-        let identifier = challenge.identifier().to_string();
-        let host = identifier.trim_start_matches("*.");
-        let record_name = format!("_acme-challenge.{host}");
-        let record_value = challenge.key_authorization().dns_value();
+            let identifier = challenge.identifier().to_string();
+            let host = identifier.trim_start_matches("*.");
+            let record_name = format!("_acme-challenge.{host}");
+            let record_value = challenge.key_authorization().dns_value();
 
-        info!("provisioning DNS-01 TXT record {record_name}");
-        let record = dns.create_txt(&record_name, &record_value).await?;
-        records.push(record);
+            info!("provisioning DNS-01 TXT record {record_name}");
+            let record = dns
+                .create_txt(&record_name, &record_value)
+                .await
+                .with_context(|| format!("creating TXT record {record_name}"))?;
+            records.push(record);
+            pending.push((record_name, record_value));
+        }
+    }
 
-        wait_for_txt(
-            http,
-            &record_name,
-            &record_value,
-            Duration::from_secs(acme.dns_propagation_timeout_secs),
-        )
-        .await?;
+    wait_for_txt_records(
+        http,
+        &pending,
+        Duration::from_secs(acme.dns_propagation_timeout_secs),
+    )
+    .await?;
 
-        challenge.set_ready().await?;
-        info!("challenge for {identifier} marked ready");
+    // Phase 2: all records exist, mark every challenge ready.
+    {
+        let mut auths = order.authorizations();
+        while let Some(auth) = auths.next().await {
+            let mut auth = auth.context("fetching ACME authorization")?;
+            let mut challenge = auth
+                .challenge(ChallengeType::Dns01)
+                .context("ACME server did not offer a DNS-01 challenge")?;
+            let identifier = challenge.identifier().to_string();
+            challenge
+                .set_ready()
+                .await
+                .with_context(|| format!("marking challenge for {identifier} ready"))?;
+            info!("challenge for {identifier} marked ready");
+        }
     }
 
     let retry = RetryPolicy::default().timeout(ORDER_TIMEOUT);
-    let status = order.poll_ready(&retry).await?;
+    let status = order
+        .poll_ready(&retry)
+        .await
+        .context("waiting for ACME order to become ready")?;
     if status != OrderStatus::Ready {
         bail!("ACME order became {status:?} instead of ready");
     }
@@ -126,9 +177,15 @@ async fn complete_order(
     let csr = params
         .serialize_request(&key_pair)
         .context("building CSR")?;
-    order.finalize_csr(csr.der()).await?;
+    order
+        .finalize_csr(csr.der())
+        .await
+        .context("finalizing ACME order")?;
 
-    let cert_pem = order.poll_certificate(&retry).await?;
+    let cert_pem = order
+        .poll_certificate(&retry)
+        .await
+        .context("waiting for the certificate to be issued")?;
     Ok(IssuedCertificate {
         cert_pem,
         key_pem: key_pair.serialize_pem(),
