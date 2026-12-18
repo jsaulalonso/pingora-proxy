@@ -166,19 +166,9 @@ async fn complete_order(
         bail!("ACME order became {status:?} instead of ready");
     }
 
-    let key_pair = KeyPair::generate().context("generating certificate key")?;
-    // The SANs must be exactly the identifiers of the order; the ACME server
-    // rejects a CSR that asks for anything else.
-    let sans: Vec<String> = base_domains
-        .iter()
-        .flat_map(|base| [format!("*.{base}"), base.clone()])
-        .collect();
-    let params = CertificateParams::new(sans).context("building CSR parameters")?;
-    let csr = params
-        .serialize_request(&key_pair)
-        .context("building CSR")?;
+    let (csr_der, key_pem) = build_csr(base_domains)?;
     order
-        .finalize_csr(csr.der())
+        .finalize_csr(&csr_der)
         .await
         .context("finalizing ACME order")?;
 
@@ -186,10 +176,25 @@ async fn complete_order(
         .poll_certificate(&retry)
         .await
         .context("waiting for the certificate to be issued")?;
-    Ok(IssuedCertificate {
-        cert_pem,
-        key_pem: key_pair.serialize_pem(),
-    })
+    Ok(IssuedCertificate { cert_pem, key_pem })
+}
+
+/// Build the CSR for the order. The SANs must be exactly the identifiers of
+/// the order; the ACME server rejects a CSR that asks for anything else.
+fn build_csr(base_domains: &[String]) -> Result<(Vec<u8>, String)> {
+    let key_pair = KeyPair::generate().context("generating certificate key")?;
+    let sans: Vec<String> = base_domains
+        .iter()
+        .flat_map(|base| [format!("*.{base}"), base.clone()])
+        .collect();
+    let mut params = CertificateParams::new(sans).context("building CSR parameters")?;
+    // rcgen defaults to CN "rcgen self signed cert", which ACME CAs reject as
+    // an invalid domain name. The SANs are all the CA needs.
+    params.distinguished_name = rcgen::DistinguishedName::new();
+    let csr = params
+        .serialize_request(&key_pair)
+        .context("building CSR")?;
+    Ok((csr.der().to_vec(), key_pair.serialize_pem()))
 }
 
 async fn load_or_create_account(acme: &AcmeConfig) -> Result<Account> {
@@ -367,4 +372,52 @@ fn write_file(path: &Path, data: &[u8], mode: u32) -> Result<()> {
     }
     fs::rename(&tmp, path)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use x509_parser::prelude::{FromDer, GeneralName, ParsedExtension, X509CertificationRequest};
+
+    #[test]
+    fn csr_has_sans_and_no_common_name() {
+        let domains = vec!["example.com".to_string(), "example.org".to_string()];
+        let (der, key_pem) = build_csr(&domains).unwrap();
+        assert!(key_pem.contains("PRIVATE KEY"));
+
+        let (_, csr) = X509CertificationRequest::from_der(&der).unwrap();
+        assert_eq!(
+            csr.certification_request_info
+                .subject
+                .iter_common_name()
+                .count(),
+            0
+        );
+
+        let san = csr
+            .requested_extensions()
+            .unwrap()
+            .find_map(|ext| match ext {
+                ParsedExtension::SubjectAlternativeName(san) => Some(san),
+                _ => None,
+            })
+            .unwrap();
+        let names: Vec<&str> = san
+            .general_names
+            .iter()
+            .filter_map(|name| match name {
+                GeneralName::DNSName(name) => Some(*name),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                "*.example.com",
+                "example.com",
+                "*.example.org",
+                "example.org"
+            ]
+        );
+    }
 }
