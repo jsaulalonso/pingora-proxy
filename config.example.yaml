@@ -1,0 +1,48 @@
+# pingora-proxy configuration
+listen:
+  http: "0.0.0.0:80"
+  https: "0.0.0.0:443"
+
+# Redirect plain HTTP to HTTPS (only when an HTTPS listener exists).
+redirect_http_to_https: true
+
+# Certificate files. Not needed with ACME: they default to
+# <acme.storage_dir>/wildcard.crt and <acme.storage_dir>/wildcard.key.
+# Required when ACME is disabled.
+# tls:
+#   cert_file: "./certs/wildcard.crt"
+#   key_file: "./certs/wildcard.key"
+
+acme:
+  enabled: true
+  email: "admin@example.com"
+  # Use the staging URL while testing:
+  # https://acme-staging-v02.api.letsencrypt.org/directory
+  directory_url: "https://acme-v02.api.letsencrypt.org/directory"
+  storage_dir: "./certs"
+  renew_before_days: 30
+  check_interval_hours: 12
+  dns_propagation_timeout_secs: 120
+  # Empty: base domains are derived from the routes below
+  # (app.example.com -> example.com).
+  domains: []
+  dns_provider:
+    type: cloudflare
+    api_token: "${CLOUDFLARE_API_TOKEN}"
+    # Alternative auth with the global API key:
+    # api_key: "${CLOUDFLARE_API_KEY}"
+    # email: "admin@example.com"
+    # zone_id: "0123456789abcdef0123456789abcdef"
+
+routes:
+  - domains: ["app.example.com"]
+    upstream: "127.0.0.1:8080"
+
+  - domains: ["*.example.org", "example.org"]
+    upstream: "https://backend.internal:8443"
+    sni: "backend.internal"
+    preserve_host: true
+
+  # Catch-all (optional)
+  - domains: ["*"]
+    upstream: "127.0.0.1:9000"

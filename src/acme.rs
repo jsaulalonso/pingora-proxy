@@ -1,0 +1,313 @@
+//! ACME certificate issuance and renewal using the DNS-01 challenge.
+
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+use anyhow::{Context, Result, bail};
+use instant_acme::{
+    Account, AccountCredentials, ChallengeType, Identifier, NewAccount, NewOrder, OrderStatus,
+    RetryPolicy,
+};
+use log::{info, warn};
+use rcgen::{CertificateParams, KeyPair};
+
+use crate::{
+    config::{AcmeConfig, DnsProviderConfig},
+    dns::{CloudflareDns, DnsRecord, wait_for_txt},
+    tls::CertStore,
+};
+
+/// How long to wait for the ACME order / certificate before giving up.
+const ORDER_TIMEOUT: Duration = Duration::from_secs(300);
+
+pub struct IssuedCertificate {
+    pub cert_pem: String,
+    pub key_pem: String,
+}
+
+/// Issue a wildcard certificate (plus the apex domain) for every base domain.
+/// All domains are grouped in a single order/certificate.
+pub async fn issue_certificate(
+    acme: &AcmeConfig,
+    base_domains: &[String],
+) -> Result<IssuedCertificate> {
+    if base_domains.is_empty() {
+        bail!("no base domains to request a certificate for");
+    }
+    let provider = acme
+        .dns_provider
+        .as_ref()
+        .context("missing DNS provider configuration")?;
+    let DnsProviderConfig::Cloudflare { .. } = provider;
+    let dns = CloudflareDns::from_config(provider)?;
+    let http = reqwest::Client::builder()
+        .user_agent(concat!("pingora-proxy/", env!("CARGO_PKG_VERSION")))
+        .build()?;
+
+    let account = load_or_create_account(acme).await?;
+
+    let identifiers: Vec<Identifier> = base_domains
+        .iter()
+        .flat_map(|base| {
+            [
+                Identifier::Dns(format!("*.{base}")),
+                Identifier::Dns(base.clone()),
+            ]
+        })
+        .collect();
+    info!("requesting certificate for {identifiers:?}");
+
+    let mut order = account.new_order(&NewOrder::new(&identifiers)).await?;
+
+    let mut records: Vec<DnsRecord> = Vec::new();
+    let result = complete_order(&mut order, base_domains, &dns, &http, acme, &mut records).await;
+
+    for record in &records {
+        if let Err(err) = dns.delete_txt(record).await {
+            warn!("failed to clean up TXT record {}: {err:#}", record.name);
+        }
+    }
+    result
+}
+
+async fn complete_order(
+    order: &mut instant_acme::Order,
+    base_domains: &[String],
+    dns: &CloudflareDns,
+    http: &reqwest::Client,
+    acme: &AcmeConfig,
+    records: &mut Vec<DnsRecord>,
+) -> Result<IssuedCertificate> {
+    let mut auths = order.authorizations();
+    while let Some(auth) = auths.next().await {
+        let mut auth = auth?;
+        let mut challenge = auth
+            .challenge(ChallengeType::Dns01)
+            .context("ACME server did not offer a DNS-01 challenge")?;
+
+        let identifier = challenge.identifier().to_string();
+        let host = identifier.trim_start_matches("*.");
+        let record_name = format!("_acme-challenge.{host}");
+        let record_value = challenge.key_authorization().dns_value();
+
+        info!("provisioning DNS-01 TXT record {record_name}");
+        let record = dns.create_txt(&record_name, &record_value).await?;
+        records.push(record);
+
+        wait_for_txt(
+            http,
+            &record_name,
+            &record_value,
+            Duration::from_secs(acme.dns_propagation_timeout_secs),
+        )
+        .await?;
+
+        challenge.set_ready().await?;
+        info!("challenge for {identifier} marked ready");
+    }
+
+    let retry = RetryPolicy::default().timeout(ORDER_TIMEOUT);
+    let status = order.poll_ready(&retry).await?;
+    if status != OrderStatus::Ready {
+        bail!("ACME order became {status:?} instead of ready");
+    }
+
+    let key_pair = KeyPair::generate().context("generating certificate key")?;
+    // The SANs must be exactly the identifiers of the order; the ACME server
+    // rejects a CSR that asks for anything else.
+    let sans: Vec<String> = base_domains
+        .iter()
+        .flat_map(|base| [format!("*.{base}"), base.clone()])
+        .collect();
+    let params = CertificateParams::new(sans).context("building CSR parameters")?;
+    let csr = params
+        .serialize_request(&key_pair)
+        .context("building CSR")?;
+    order.finalize_csr(csr.der()).await?;
+
+    let cert_pem = order.poll_certificate(&retry).await?;
+    Ok(IssuedCertificate {
+        cert_pem,
+        key_pem: key_pair.serialize_pem(),
+    })
+}
+
+async fn load_or_create_account(acme: &AcmeConfig) -> Result<Account> {
+    let credentials_path = acme.storage_dir.join("acme-account.json");
+    let builder = Account::builder()?;
+    if credentials_path.exists() {
+        let raw = fs::read(&credentials_path)
+            .with_context(|| format!("reading ACME account {}", credentials_path.display()))?;
+        let credentials: AccountCredentials =
+            serde_json::from_slice(&raw).context("parsing ACME account credentials")?;
+        return builder
+            .from_credentials(credentials)
+            .await
+            .context("restoring ACME account");
+    }
+
+    let email = acme.email.as_deref().context("missing acme.email")?;
+    let contact = format!("mailto:{email}");
+    let (account, credentials) = builder
+        .create(
+            &NewAccount {
+                contact: &[contact.as_str()],
+                terms_of_service_agreed: true,
+                only_return_existing: false,
+            },
+            acme.directory_url.clone(),
+            None,
+        )
+        .await
+        .context("creating ACME account")?;
+    let raw = serde_json::to_vec_pretty(&credentials)?;
+    write_file(&credentials_path, &raw, 0o600)?;
+    Ok(account)
+}
+
+/// Number of days until the certificate in `path` expires, if it can be read.
+pub fn days_until_expiry(path: &Path) -> Option<i64> {
+    let raw = fs::read(path).ok()?;
+    let (_, pem) = x509_parser::pem::parse_x509_pem(&raw).ok()?;
+    let cert = pem.parse_x509().ok()?;
+    let not_after = cert.validity().not_after.timestamp();
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs() as i64;
+    Some((not_after - now) / 86_400)
+}
+
+/// Ensure a valid certificate exists, issuing/renewing it if needed. If
+/// issuance fails but an existing certificate is still present it is used
+/// anyway (with a warning), so a temporary ACME outage does not take the
+/// proxy down.
+pub fn ensure_certificate(
+    acme: &AcmeConfig,
+    base_domains: &[String],
+    cert_path: &Path,
+    key_path: &Path,
+    store: &CertStore,
+) -> Result<()> {
+    let needs_renewal = match days_until_expiry(cert_path) {
+        Some(days) => days < acme.renew_before_days as i64,
+        None => true,
+    };
+    let have_existing = cert_path.exists() && key_path.exists();
+
+    if !needs_renewal {
+        match store.load_files(cert_path, key_path) {
+            Ok(()) => {
+                info!("certificate {} is still valid", cert_path.display());
+                return Ok(());
+            }
+            Err(err) => {
+                warn!("existing certificate could not be loaded ({err:#}); requesting a new one")
+            }
+        }
+    }
+
+    info!("certificate is missing or expiring, requesting a new one");
+    match issue_and_store(acme, base_domains, cert_path, key_path, store) {
+        Ok(()) => Ok(()),
+        Err(err) if have_existing => {
+            warn!("certificate renewal failed, keeping the existing certificate: {err:#}");
+            store.load_files(cert_path, key_path)?;
+            Ok(())
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn issue_and_store(
+    acme: &AcmeConfig,
+    base_domains: &[String],
+    cert_path: &Path,
+    key_path: &Path,
+    store: &CertStore,
+) -> Result<()> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .context("creating ACME runtime")?;
+    let issued = runtime.block_on(issue_certificate(acme, base_domains))?;
+
+    fs::create_dir_all(
+        cert_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new(".")),
+    )?;
+    write_file(cert_path, issued.cert_pem.as_bytes(), 0o644)?;
+    write_file(key_path, issued.key_pem.as_bytes(), 0o600)?;
+    store.load_files(cert_path, key_path)?;
+    info!("certificate written to {}", cert_path.display());
+    Ok(())
+}
+
+/// Spawn a background thread that periodically checks and renews the
+/// certificate. The renewed certificate is hot-reloaded into the TLS listener.
+pub fn spawn_renewal(
+    acme: AcmeConfig,
+    base_domains: Vec<String>,
+    cert_path: PathBuf,
+    key_path: PathBuf,
+    store: CertStore,
+) -> std::thread::JoinHandle<()> {
+    std::thread::Builder::new()
+        .name("acme-renewal".to_string())
+        .spawn(move || {
+            let runtime = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(rt) => rt,
+                Err(err) => {
+                    warn!("could not start ACME renewal runtime: {err}");
+                    return;
+                }
+            };
+            loop {
+                std::thread::sleep(Duration::from_secs(acme.check_interval_hours.max(1) * 3600));
+                let needs_renewal = match days_until_expiry(&cert_path) {
+                    Some(days) => days < acme.renew_before_days as i64 || !store.is_loaded(),
+                    None => true,
+                };
+                if !needs_renewal {
+                    continue;
+                }
+                info!("renewing certificate");
+                let result = runtime.block_on(issue_certificate(&acme, &base_domains));
+                match result {
+                    Ok(issued) => {
+                        if let Err(err) = write_file(&cert_path, issued.cert_pem.as_bytes(), 0o644)
+                            .and_then(|_| write_file(&key_path, issued.key_pem.as_bytes(), 0o600))
+                        {
+                            warn!("failed to persist renewed certificate: {err:#}");
+                            continue;
+                        }
+                        match store.load_files(&cert_path, &key_path) {
+                            Ok(()) => info!("certificate renewed and reloaded"),
+                            Err(err) => warn!("failed to reload certificate: {err:#}"),
+                        }
+                    }
+                    Err(err) => warn!("certificate renewal failed: {err:#}"),
+                }
+            }
+        })
+        .expect("failed to spawn ACME renewal thread")
+}
+
+fn write_file(path: &Path, data: &[u8], mode: u32) -> Result<()> {
+    let parent = path.parent().unwrap_or(Path::new("."));
+    fs::create_dir_all(parent)?;
+    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+    fs::write(&tmp, data)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&tmp, fs::Permissions::from_mode(mode))?;
+    }
+    fs::rename(&tmp, path)?;
+    Ok(())
+}

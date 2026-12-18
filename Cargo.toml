@@ -1,0 +1,25 @@
+[package]
+name = "pingora-proxy"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1.0.105"
+arc-swap = "1.9.5"
+async-trait = "0.1.92"
+env_logger = "0.11.13"
+instant-acme = { version = "0.8", default-features = false, features = ["hyper-rustls", "ring"] }
+log = "0.4.35"
+pingora = { version = "0.9", features = ["proxy", "rustls"] }
+psl = "2.1.280"
+rcgen = "0.14.12"
+reqwest = { version = "0.13.5", default-features = false, features = ["json", "query", "rustls-no-provider"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+serde_yaml = "0.9.34"
+tokio = { version = "1.54.2", features = ["rt-multi-thread", "macros", "time", "signal", "net"] }
+x509-parser = "0.18.1"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
