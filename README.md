@@ -11,7 +11,7 @@ Route incoming requests by `Host` header, forward them to the right upstream, an
 ## Features
 
 - **Domain routing** — exact hosts, `*.example.com` wildcards, and a `*` catch-all.
-- **HTTP and HTTPS** — HTTP/1.1 and HTTP/2 on the TLS listener.
+- **HTTP and HTTPS** — HTTP/1.1 (HTTP/2 is disabled for client compatibility).
 - **Optional HTTP → HTTPS redirect.**
 - **Wildcard certificates** — one certificate with `*.example.com` and `example.com` SANs for every base domain.
 - **ACME DNS-01** with Cloudflare as the DNS provider.
@@ -235,7 +235,6 @@ Delete `acme-account.json` when switching ACME directories: the account is tied 
 - **Allocation-light routing**: the host is normalized once, wildcard suffixes are precomputed, and lookup is a hash map plus suffix comparisons.
 - **Per-request logs at `debug`**, so `RUST_LOG=info` has no per-request formatting cost. Use `RUST_LOG=debug` for access logs.
 - **Lock-free certificate lookup** during the TLS handshake (`ArcSwap`); renewal happens on a separate thread.
-- **HTTP/2** enabled on the HTTPS listener.
 - **Release profile** with thin LTO and a single codegen unit.
 
 ## Development

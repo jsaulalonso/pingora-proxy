@@ -10,7 +10,7 @@ use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use log::{info, warn};
 use pingora::{
-    listeners::{TlsAccept, tls::TlsSettings},
+    listeners::{ALPN, TlsAccept, tls::TlsSettings},
     proxy::http_proxy_service,
     server::Server,
 };
@@ -111,7 +111,8 @@ fn main() -> Result<()> {
         let resolver = Arc::new(DynamicCertResolver::new(store));
         let mut tls_settings = TlsSettings::with_callbacks(Box::new(NoopTlsCallbacks))?;
         tls_settings.set_cert_resolver(resolver);
-        tls_settings.enable_h2();
+        // Advertise HTTP/1.1 only. Some clients do not support HTTP/2.
+        tls_settings.set_alpn(ALPN::H1);
 
         let proxy = DomainProxy::new(routes.clone(), ProxyMode::Route, "https");
         let mut service = http_proxy_service(&server.configuration, proxy);
